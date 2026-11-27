@@ -1,0 +1,10 @@
+module github.com/djylb/forwardlisten
+
+go 1.27
+
+require (
+	github.com/djylb/lifecycle v0.0.0-20261127164659-5bbfbb7a7498
+	github.com/djylb/netx v0.0.0-20261127191924-b92e7788f062
+	github.com/djylb/portmux v0.0.0-20261127192137-faf5ace3de3c
+	github.com/djylb/timeshim v0.0.0-20261127164912-d5db81fbd4d9
+)

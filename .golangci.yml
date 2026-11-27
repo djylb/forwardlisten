@@ -1,0 +1,60 @@
+version: "2"
+
+linters:
+  default: all
+  disable:
+    # Formatting and naming style that gofmt and the code's idiom already
+    # settle: blank-line placement, short names in short scopes, the
+    # if err := f(); err != nil form, embedded-field spacing.
+    - wsl
+    - wsl_v5
+    - nlreturn
+    - varnamelen
+    - noinlineerr
+    - embeddedstructfieldcheck
+    - lll
+    # Zero values are ready to use; literals name only the fields they set.
+    - exhaustruct
+    - exhaustruct_v5
+    # Methods are ordered by topic, next to the code they serve.
+    - funcorder
+    # Deprecated, replaced by gomodguard_v2.
+    - gomodguard
+    # Transport interfaces select the dependencies allowed by the module.
+    - depguard
+    # The listener mode switch keeps socket setup and rollback together.
+    - cyclop
+    # Tests exercise the listener and its clock as a unit.
+    - testpackage
+    - paralleltest
+    - tparallel
+    # Network interfaces return transport implementations and their errors.
+    - ireturn
+    - wrapcheck
+  settings:
+    govet:
+      enable-all: true
+    exhaustive:
+      default-signifies-exhaustive: true
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+  exclusions:
+    rules:
+      # For pointer-byte reports, fields keep their order of meaning.
+      - linters:
+          - govet
+        text: '^fieldalignment: .+ has [0-9]+ leading bytes of pointer data but optimal value is [0-9]+$'
+      # Tests keep shared fixtures in package variables, seed a
+      # deterministic generator and run the go tool by name.
+      - path: _test\.go
+        linters:
+          - gochecknoglobals
+      - path: _test\.go
+        linters:
+          - gosec
+        text: "G404|G204"
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
