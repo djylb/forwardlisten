@@ -12,7 +12,7 @@ import (
 
 type redirectSockets struct{ maxFlows int }
 
-func systemTransparent(c Config) Transparent { return redirectSockets{c.UDPFlows} }
+func systemTransparent(c Config) TransparentBackend { return redirectSockets{c.UDPFlows} }
 
 // TransparentSupported reports whether the system backend supports TCP and UDP redirection.
 func TransparentSupported() bool { return true }

@@ -28,12 +28,12 @@ func ExampleListen() {
 		}
 	}()
 
-	listener, err := forwardlisten.Listen(ctx, forwardlisten.Config{Target: upstream.Addr().String()}, &net.Dialer{})
+	listener, err := forwardlisten.Listen(ctx, forwardlisten.Config{Dialer: &net.Dialer{}, Target: upstream.Addr().String()})
 	if err != nil {
 		panic(err)
 	}
 	defer func() { _ = listener.Close() }()
-	client, err := (&net.Dialer{}).DialContext(ctx, "tcp", listener.Addr())
+	client, err := (&net.Dialer{}).DialContext(ctx, "tcp", listener.Address())
 	if err != nil {
 		panic(err)
 	}
@@ -50,14 +50,15 @@ func ExampleListenGroup() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	listeners, err := forwardlisten.ListenGroup(ctx, []forwardlisten.Config{
-		{Mode: forwardlisten.TCPUDP, Target: "localhost:9000"},
-		{Mode: forwardlisten.Proxy},
-	}, &net.Dialer{})
+		{Dialer: &net.Dialer{}, Mode: forwardlisten.TCPUDP, Target: "localhost:9000"},
+		{Dialer: &net.Dialer{}, Mode: forwardlisten.Proxy},
+	})
 	if err != nil {
 		panic(err)
 	}
 	for _, listener := range listeners {
-		<-listener.Drain()
+		listener.Drain()
+		<-listener.Done()
 		fmt.Println(listener.Flows())
 	}
 	// Output:

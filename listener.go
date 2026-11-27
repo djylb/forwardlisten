@@ -19,41 +19,42 @@ import (
 type Listener struct {
 	groupReady <-chan struct{}
 
-	cfg      Config
-	dialer   Dialer
-	sc       *lifecycle.Scope
-	addr     string
-	tcp      net.Listener
-	udp      net.Listener
-	proxy    *proxyServer
-	release  func()
-	closeErr error
-	mu       sync.Mutex
-	udpFlows int
-	flows    int64
-	closed   chan struct{}
-	closing  bool
-	draining bool
+	cfg       Config
+	acceptErr error
+	sc        *lifecycle.Scope
+	addr      string
+	tcp       net.Listener
+	udp       net.Listener
+	proxy     *proxyServer
+	release   func()
+	closeErr  error
+	mu        sync.Mutex
+	udpFlows  int
+	flows     int64
+	closed    chan struct{}
+	closing   bool
+	draining  bool
 }
 
 // Listen binds all required sockets before admitting any flow. It returns
 // after setup. The listener runs until ctx ends (or Scope closes), Drain
-// completes, or Close is called. A failed setup releases all acquisitions.
-func Listen(ctx context.Context, cfg Config, dialer Dialer) (*Listener, error) {
-	return listen(ctx, cfg, dialer, nil)
+// completes, Close is called or accepting fails. A failed setup releases all
+// acquisitions.
+func Listen(ctx context.Context, cfg Config) (*Listener, error) {
+	return listen(ctx, cfg, nil)
 }
 
 // ListenGroup binds a set of listeners transactionally. Results follow the
 // input order and can be drained individually. No member admits a flow
 // until all binds succeed and its own Ready gate opens.
-func ListenGroup(ctx context.Context, configs []Config, dialer Dialer) ([]*Listener, error) {
+func ListenGroup(ctx context.Context, configs []Config) ([]*Listener, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	ready := make(chan struct{})
 	listeners := make([]*Listener, 0, len(configs))
 	for _, cfg := range configs {
-		l, err := listen(ctx, cfg, dialer, ready)
+		l, err := listen(ctx, cfg, ready)
 		if err != nil {
 			closeListeners(listeners)
 			return nil, err
@@ -76,17 +77,14 @@ func closeListeners(listeners []*Listener) {
 	}
 }
 
-func listen(ctx context.Context, cfg Config, dialer Dialer, ready <-chan struct{}) (*Listener, error) {
+func listen(ctx context.Context, cfg Config, ready <-chan struct{}) (*Listener, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
-	}
-	if dialer == nil {
-		return nil, ErrInvalidConfig
 	}
 	if err := cfg.defaults(); err != nil {
 		return nil, err
 	}
-	l := &Listener{cfg: cfg, dialer: dialer, groupReady: ready, closed: make(chan struct{})}
+	l := &Listener{cfg: cfg, groupReady: ready, closed: make(chan struct{})}
 	if cfg.Scope == nil {
 		l.sc = lifecycle.New(ctx, lifecycle.CancelOnError())
 	} else {
@@ -123,7 +121,7 @@ func (l *Listener) reserve(addr string) error {
 	}
 	release, err := l.cfg.Reserve(addr)
 	if err != nil {
-		return &BindError{err}
+		return &BindError{Err: err, Address: addr}
 	}
 	if l.release != nil {
 		l.release()
@@ -148,7 +146,7 @@ func (l *Listener) open(ctx context.Context) error {
 		pc, err = udp(addr)
 	case Proxy, TCPUDP:
 		l.tcp, pc, err = listenPair(ctx, addr, tcp, udp)
-	case Redirect:
+	case Transparent:
 		if l.cfg.Transparent == nil {
 			l.cfg.Transparent = systemTransparent(l.cfg)
 		}
@@ -161,7 +159,7 @@ func (l *Listener) open(ctx context.Context) error {
 		return ErrUnsupported
 	}
 	if err != nil {
-		return &BindError{err}
+		return &BindError{Err: err, Address: addr}
 	}
 	if pc != nil {
 		l.addr = pc.LocalAddr().String()
@@ -199,7 +197,7 @@ func listenPair[U io.Closer](ctx context.Context, addr string, tcp func(string) 
 			return ln, u, nil
 		}
 		_ = ln.Close()
-		if port != "0" || attempt == ephemeralAttempts || !errors.Is(&BindError{err}, ErrAddressInUse) {
+		if port != "0" || attempt == ephemeralAttempts || !errors.Is(&BindError{Err: err, Address: addr}, ErrAddressInUse) {
 			return nil, zero, err
 		}
 	}
@@ -264,12 +262,12 @@ func (l *Listener) acceptFailed(ctx context.Context, err error) {
 	if active {
 		l.draining = true
 	}
+	if active {
+		l.acceptErr = err
+	}
 	l.mu.Unlock()
 	if active {
 		_ = l.Close()
-		if l.cfg.OnAcceptError != nil {
-			l.cfg.OnAcceptError(err)
-		}
 	}
 }
 
@@ -305,8 +303,8 @@ func (l *Listener) finishFlow(udp bool) {
 	}
 }
 
-// Addr returns the bound host:port.
-func (l *Listener) Addr() string { return l.addr }
+// Address returns the bound host:port.
+func (l *Listener) Address() string { return l.addr }
 
 // Flows counts admitted connections and UDP flows, including pending dials.
 func (l *Listener) Flows() int64 {
@@ -315,9 +313,9 @@ func (l *Listener) Flows() int64 {
 	return l.flows
 }
 
-// Drain stops admission, lets existing flows finish and releases the
-// listener. Its channel closes after sockets, reservations and flows end.
-func (l *Listener) Drain() <-chan struct{} {
+// Drain stops admission, lets existing flows finish and then releases the
+// listener. Done closes after sockets, reservations and flows end.
+func (l *Listener) Drain() {
 	l.mu.Lock()
 	start := !l.draining
 	l.draining = true
@@ -335,12 +333,23 @@ func (l *Listener) Drain() <-chan struct{} {
 			l.proxy.drain(l.sc)
 		}
 	}
-	return l.sc.Finished()
+}
+
+// Done closes after the listener has stopped and its sockets, reservations,
+// flow goroutines and callbacks have finished, whatever stopped it.
+func (l *Listener) Done() <-chan struct{} { return l.sc.Finished() }
+
+// Err returns the accept error that stopped an active listener. It is nil
+// while the listener runs and after a stop by Close, Drain or cancellation.
+func (l *Listener) Err() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.acceptErr
 }
 
 // Close cancels in-flight dials and flows. Concurrent callers all wait for
-// socket closure and reservation release. Drain's channel also waits for
-// flow goroutines and callbacks to return.
+// socket closure and reservation release. Done also waits for flow
+// goroutines and callbacks to return.
 func (l *Listener) Close() error {
 	l.mu.Lock()
 	if l.closing {
@@ -383,7 +392,7 @@ func (l *Listener) fail(err error) {
 }
 func (l *Listener) serveTCP(ctx context.Context, c net.Conn) {
 	target := l.cfg.Target
-	if l.cfg.Mode == Redirect {
+	if l.cfg.Mode == Transparent {
 		dst, redirected, err := l.cfg.Transparent.OriginalDestination(c)
 		if err != nil || !redirected || !dst.IsValid() {
 			l.cfg.Log.Debug("no redirected TCP destination", "err", err)
@@ -391,7 +400,7 @@ func (l *Listener) serveTCP(ctx context.Context, c net.Conn) {
 		}
 		target = netip.AddrPortFrom(dst.Addr().Unmap(), dst.Port()).String()
 	}
-	remote, err := l.dialer.DialContext(ctx, "tcp", target)
+	remote, err := l.cfg.Dialer.DialContext(ctx, "tcp", target)
 	if err != nil {
 		l.fail(err)
 		return
@@ -402,7 +411,7 @@ func (l *Listener) serveTCP(ctx context.Context, c net.Conn) {
 }
 func (l *Listener) serveUDP(ctx context.Context, c net.Conn) {
 	target := l.cfg.Target
-	if l.cfg.Mode == Redirect {
+	if l.cfg.Mode == Transparent {
 		dst, ok := c.LocalAddr().(*net.UDPAddr)
 		if !ok || !dst.AddrPort().IsValid() {
 			return
@@ -413,7 +422,7 @@ func (l *Listener) serveUDP(ctx context.Context, c net.Conn) {
 	defer cancel(nil)
 	timer := l.cfg.Clock.AfterFunc(l.cfg.UDPIdle, func() { cancel(netx.ErrRelayIdle) })
 	defer timer.Stop()
-	remote, err := l.dialer.DialContext(ctx, "udp", target)
+	remote, err := l.cfg.Dialer.DialContext(ctx, "udp", target)
 	if err != nil {
 		l.fail(err)
 		return

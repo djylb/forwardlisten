@@ -42,11 +42,14 @@ func (l *Listener) newProxy(socket net.PacketConn) *proxyServer {
 	s := &socks5.Server{SOCKS4: true, UDPSocket: socket, UDPIdleTimeout: l.cfg.UDPIdle, Clock: l.cfg.Clock}
 	h := &httpproxy.Server{}
 	if auth := l.cfg.Authenticate; auth != nil {
-		s.Auth = []socks5.Authenticator{socks5.UserPassAuth{Check: auth}}
-		h.Auth = []httpproxy.Authenticator{httpproxy.BasicAuth{Check: auth}}
+		check := func(ctx context.Context, c net.Conn, user, password string) (bool, error) {
+			return auth(ctx, c, Credentials{User: user, Password: password})
+		}
+		s.Auth = []socks5.Authenticator{socks5.UserPassAuth{Check: check}}
+		h.Auth = []httpproxy.Authenticator{httpproxy.BasicAuth{Check: check}}
 	}
 	dial := func(ctx context.Context, c net.Conn, dst netx.Addr) (net.Conn, error) {
-		remote, err := l.dialer.DialContext(ctx, "tcp", dst.String())
+		remote, err := l.cfg.Dialer.DialContext(ctx, "tcp", dst.String())
 		if err != nil {
 			l.fail(err)
 			return nil, err
@@ -74,7 +77,7 @@ func (l *Listener) newProxy(socket net.PacketConn) *proxyServer {
 	s.DialPacket = func(ctx context.Context, _ *socks5.Request) (socks5.PacketConn, error) {
 		var pc socks5.PacketConn
 		err := ErrUnsupported
-		if d, ok := l.dialer.(PacketDialer); ok {
+		if d, ok := l.cfg.Dialer.(PacketDialer); ok {
 			pc, err = d.DialPacket(ctx)
 		}
 		if err != nil {

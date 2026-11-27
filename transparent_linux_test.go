@@ -12,7 +12,7 @@ import (
 // The system backend either binds the actual TCP/UDP pair or preserves the
 // kernel error on a host without transparent socket privileges.
 func TestSystemTransparentBind(t *testing.T) {
-	l, err := Listen(t.Context(), Config{Mode: Redirect}, &net.Dialer{})
+	l, err := listenWith(t.Context(), Config{Mode: Transparent}, &net.Dialer{})
 	if err != nil {
 		if _, ok := errors.AsType[*BindError](err); !ok || !errors.Is(err, os.ErrPermission) {
 			t.Fatal(err)
@@ -20,7 +20,7 @@ func TestSystemTransparentBind(t *testing.T) {
 		t.Logf("transparent socket privilege unavailable: %v", err)
 		return
 	}
-	ap := l.Addr()
+	ap := l.Address()
 	if err = l.Close(); err != nil {
 		t.Fatal(err)
 	}

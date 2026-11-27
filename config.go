@@ -23,11 +23,11 @@ type Mode string
 
 // Supported listener modes.
 const (
-	TCP      Mode = "tcp"
-	UDP      Mode = "udp"
-	TCPUDP   Mode = "tcp+udp"     // fixed TCP and UDP on the same port
-	Proxy    Mode = "proxy"       // HTTP and SOCKS on the same port
-	Redirect Mode = "transparent" // original destination of a redirected flow
+	TCP         Mode = "tcp"
+	UDP         Mode = "udp"
+	TCPUDP      Mode = "tcp+udp"     // fixed TCP and UDP on the same port
+	Proxy       Mode = "proxy"       // HTTP and SOCKS on the same port
+	Transparent Mode = "transparent" // original destination of a redirected flow
 )
 
 // Dialer opens a connection for network "tcp" or "udp". An empty address
@@ -51,23 +51,41 @@ type Network interface {
 	ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error)
 }
 
-// Transparent opens redirected flows. ListenUDP returns a listener whose
+// TransparentBackend opens redirected flows for Transparent mode. ListenUDP returns a listener whose
 // accepted connections preserve datagrams, report the original destination
 // as a *net.UDPAddr in LocalAddr, and reply from that address.
-type Transparent interface {
+type TransparentBackend interface {
 	Listen(ctx context.Context, network, address string) (net.Listener, error)
 	ListenUDP(ctx context.Context, address string) (net.Listener, error)
 	OriginalDestination(conn net.Conn) (netip.AddrPort, bool, error)
 }
 
+// Credentials are the username and password presented by a proxy client
+// through HTTP Basic or SOCKS5 username/password authentication.
+type Credentials struct {
+	User     string
+	Password string
+}
+
 // Config describes one listener. Callbacks may run concurrently.
 type Config struct {
-	Mode        Mode           // zero selects TCP
-	Address     string         // empty address or empty host selects loopback; port 0 allocates a port
-	Target      string         // fixed host:port, or empty for the backend's default
-	Network     Network        // nil uses system sockets
-	Clock       timeshim.Clock // nil uses system time
-	Transparent Transparent    // nil uses the system implementation on Linux
+	// Dialer opens every outbound flow. It is required.
+	Dialer Dialer
+	// Mode selects the destination source. Zero selects TCP.
+	Mode Mode
+	// Address is the listening host:port. An empty address or empty host
+	// selects loopback; port 0 allocates a port.
+	Address string
+	// Target is a fixed host:port for TCP, UDP and TCPUDP, or empty for the
+	// dialer's own default destination.
+	Target string
+	// Network supplies listening sockets. Nil uses system sockets.
+	Network Network
+	// Clock drives UDP idle timers. Nil uses system time.
+	Clock timeshim.Clock
+	// Transparent opens redirected sockets in Transparent mode. Nil uses the
+	// system implementation on Linux.
+	Transparent TransparentBackend
 	// Scope optionally owns the listener and all flow tasks. When supplied,
 	// the context passed to Listen only bounds setup.
 	Scope *lifecycle.Scope
@@ -81,12 +99,9 @@ type Config struct {
 	Admit func(netip.Addr) bool
 	// Authenticate checks HTTP Basic and SOCKS5 username/password credentials.
 	// nil permits unauthenticated proxy clients (including SOCKS4).
-	Authenticate func(context.Context, net.Conn, string, string) (bool, error)
+	Authenticate func(ctx context.Context, c net.Conn, cred Credentials) (bool, error)
 	// OnDialError observes outbound failures before protocol error replies.
-	OnDialError func(error)
-	// OnAcceptError observes the terminal error of an active listener after
-	// its sockets and reservations are released.
-	OnAcceptError func(error)
+	OnDialError func(err error)
 	// Log receives protocol and relay diagnostics. Nil discards diagnostics.
 	Log *slog.Logger
 	// UDPIdle bounds inactivity in either direction, including associations.
@@ -99,16 +114,22 @@ type Config struct {
 
 // Errors returned by listener setup. A BindError additionally matches
 // ErrAddressInUse when the underlying network or reservation reports a conflict.
+// ErrUnsupported also matches errors.ErrUnsupported.
 var (
-	ErrAddressInUse  = errors.New("forwardlisten: address already in use")
-	ErrInvalidConfig = errors.New("forwardlisten: invalid configuration")
-	ErrUnsupported   = errors.New("forwardlisten: unsupported mode or capability")
+	ErrAddressInUse = errors.New("forwardlisten: address already in use")
+	ErrInvalid      = errors.New("forwardlisten: invalid configuration")
+	ErrUnsupported  = fmt.Errorf("forwardlisten: unsupported mode or capability: %w", errors.ErrUnsupported)
 )
 
-// BindError wraps a failed socket bind or a refused reservation.
-type BindError struct{ Err error }
+// BindError wraps a failed socket bind or a refused reservation of Address.
+type BindError struct {
+	Err     error
+	Address string
+}
 
-func (e *BindError) Error() string { return "forwardlisten: bind: " + e.Err.Error() }
+func (e *BindError) Error() string {
+	return "forwardlisten: bind " + e.Address + ": " + e.Err.Error()
+}
 
 // Is recognizes a port conflict reported by the network.
 func (e *BindError) Is(target error) bool {
@@ -119,6 +140,9 @@ func (e *BindError) Unwrap() error { return e.Err }
 const defaultAddress = "127.0.0.1:0"
 
 func (c *Config) defaults() error {
+	if c.Dialer == nil {
+		return fmt.Errorf("%w: nil dialer", ErrInvalid)
+	}
 	if c.Mode == "" {
 		c.Mode = TCP
 	}
@@ -127,24 +151,24 @@ func (c *Config) defaults() error {
 	}
 	host, port, err := net.SplitHostPort(c.Address)
 	if err != nil {
-		return fmt.Errorf("%w: listen address", ErrInvalidConfig)
+		return fmt.Errorf("%w: listen address", ErrInvalid)
 	}
 	if _, err = strconv.ParseUint(port, 10, 16); err != nil {
-		return fmt.Errorf("%w: listen port", ErrInvalidConfig)
+		return fmt.Errorf("%w: listen port", ErrInvalid)
 	}
 	if host == "" {
 		c.Address = net.JoinHostPort("127.0.0.1", port)
 	}
 	if c.Target != "" {
 		if _, err := netx.ParseAddr(c.Target); err != nil || (c.Mode != TCP && c.Mode != UDP && c.Mode != TCPUDP) {
-			return fmt.Errorf("%w: fixed destination", ErrInvalidConfig)
+			return fmt.Errorf("%w: fixed destination", ErrInvalid)
 		}
 	}
 	if c.Authenticate != nil && c.Mode != Proxy {
-		return fmt.Errorf("%w: authentication requires proxy mode", ErrInvalidConfig)
+		return fmt.Errorf("%w: authentication requires proxy mode", ErrInvalid)
 	}
 	if c.UDPIdle < 0 {
-		return fmt.Errorf("%w: negative UDP idle timeout", ErrInvalidConfig)
+		return fmt.Errorf("%w: negative UDP idle timeout", ErrInvalid)
 	}
 	if c.UDPIdle == 0 {
 		c.UDPIdle = time.Minute

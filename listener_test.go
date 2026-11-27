@@ -116,9 +116,23 @@ func (c *echoConn) Write(b []byte) (int, error) {
 	return len(b), err
 }
 
+func withDialer(cfg Config, d Dialer) Config {
+	cfg.Dialer = d
+	return cfg
+}
+
+func listenWith(ctx context.Context, cfg Config, d Dialer) (*Listener, error) {
+	return Listen(ctx, withDialer(cfg, d))
+}
+
+func drain(l *Listener) <-chan struct{} {
+	l.Drain()
+	return l.Done()
+}
+
 func start(t *testing.T, cfg Config, d Dialer) *Listener {
 	t.Helper()
-	l, err := Listen(t.Context(), cfg, d)
+	l, err := listenWith(t.Context(), cfg, d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,7 +141,7 @@ func start(t *testing.T, cfg Config, d Dialer) *Listener {
 			t.Error(err)
 		}
 		select {
-		case <-l.Drain():
+		case <-l.Done():
 		case <-time.After(5 * time.Second):
 			t.Error("flows still active after close")
 		}
@@ -145,7 +159,7 @@ func readLine(t *testing.T, c net.Conn, want string) {
 
 func TestTCP(t *testing.T) {
 	l := start(t, Config{Target: "db:5432"}, &backend{})
-	c, err := (&net.Dialer{}).DialContext(deadline(t), "tcp", l.Addr())
+	c, err := (&net.Dialer{}).DialContext(deadline(t), "tcp", l.Address())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +175,7 @@ func TestUDPFlowsAndIdle(t *testing.T) {
 	network := memnet.New()
 	f := &backend{}
 	l := start(t, Config{Network: network, Clock: clk, Mode: UDP}, f)
-	dst := memAddr(l.Addr())
+	dst := memAddr(l.Address())
 	cs := make([]net.PacketConn, 0, 2)
 	for range 2 {
 		c, err := network.ListenPacket(t.Context(), "udp", "127.0.0.1:0")
@@ -232,11 +246,13 @@ func (a memAddr) String() string { return string(a) }
 // request; accounts refuse clients without them.
 func TestProxy(t *testing.T) {
 	f := &backend{}
-	l := start(t, Config{Mode: Proxy, Authenticate: socks5.Credentials(map[string]string{"u": "p"}).Check}, f)
+	l := start(t, Config{Mode: Proxy, Authenticate: func(ctx context.Context, c net.Conn, cred Credentials) (bool, error) {
+		return socks5.Credentials(map[string]string{"u": "p"}).Check(ctx, c, cred.User, cred.Password)
+	}}, f)
 	ctx := deadline(t)
 
-	checkSOCKS(ctx, t, l.Addr(), f)
-	hc, err := (&net.Dialer{}).DialContext(ctx, "tcp", l.Addr())
+	checkSOCKS(ctx, t, l.Address(), f)
+	hc, err := (&net.Dialer{}).DialContext(ctx, "tcp", l.Address())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +271,7 @@ func TestProxy(t *testing.T) {
 	_ = hc.Close()
 
 	// A forwarded request goes to its host; the fake echoes the request.
-	pu := &url.URL{Scheme: "http", User: url.UserPassword("u", "p"), Host: l.Addr()}
+	pu := &url.URL{Scheme: "http", User: url.UserPassword("u", "p"), Host: l.Address()}
 	cl := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(pu)}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://plain.example:8080/x", nil)
 	if err != nil {
@@ -273,13 +289,13 @@ func TestProxy(t *testing.T) {
 	}
 
 	t.Run("auth refused", func(t *testing.T) {
-		if _, err := (&socks5.Dialer{ProxyAddr: l.Addr()}).DialContext(ctx, "tcp", "example.com:80"); err == nil {
+		if _, err := (&socks5.Dialer{ProxyAddr: l.Address()}).DialContext(ctx, "tcp", "example.com:80"); err == nil {
 			t.Fatal("socks5 without credentials accepted")
 		}
-		if _, err := (&socks5.Dialer{ProxyAddr: l.Addr(), Username: "u", Password: "x"}).DialContext(ctx, "tcp", "example.com:80"); err == nil {
+		if _, err := (&socks5.Dialer{ProxyAddr: l.Address(), Username: "u", Password: "x"}).DialContext(ctx, "tcp", "example.com:80"); err == nil {
 			t.Fatal("socks5 with a wrong password accepted")
 		}
-		hc, err := (&net.Dialer{}).DialContext(ctx, "tcp", l.Addr())
+		hc, err := (&net.Dialer{}).DialContext(ctx, "tcp", l.Address())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -333,12 +349,12 @@ func TestProxyFailure(t *testing.T) {
 	var reasons []error
 	l := start(t, Config{Mode: Proxy, OnDialError: func(err error) { mu.Lock(); reasons = append(reasons, err); mu.Unlock() }}, f)
 	ctx := deadline(t)
-	_, err := (&socks5.Dialer{ProxyAddr: l.Addr()}).DialContext(ctx, "tcp", "example.com:80")
+	_, err := (&socks5.Dialer{ProxyAddr: l.Address()}).DialContext(ctx, "tcp", "example.com:80")
 	var re *socks5.ReplyError
 	if !errors.As(err, &re) || re.Reply != socks5.ReplyGeneralFailure {
 		t.Fatalf("socks5: %v", err)
 	}
-	hc, err := (&net.Dialer{}).DialContext(deadline(t), "tcp", l.Addr())
+	hc, err := (&net.Dialer{}).DialContext(deadline(t), "tcp", l.Address())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -410,8 +426,8 @@ func (c dstConn) LocalAddr() net.Addr { return c.dst }
 func TestTransparent(t *testing.T) {
 	f := &backend{}
 	tn := &fakeTransparent{dst: netip.MustParseAddrPort("[::ffff:192.0.2.7]:443")}
-	l := start(t, Config{Mode: Redirect, Transparent: tn}, f)
-	direct, err := (&net.Dialer{}).DialContext(deadline(t), "tcp", l.Addr())
+	l := start(t, Config{Mode: Transparent, Transparent: tn}, f)
+	direct, err := (&net.Dialer{}).DialContext(deadline(t), "tcp", l.Address())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -420,7 +436,7 @@ func TestTransparent(t *testing.T) {
 		t.Fatalf("not redirected: %d %v", n, readErr)
 	}
 	_ = direct.Close()
-	c, err := (&net.Dialer{}).DialContext(deadline(t), "tcp", l.Addr())
+	c, err := (&net.Dialer{}).DialContext(deadline(t), "tcp", l.Address())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -430,7 +446,7 @@ func TestTransparent(t *testing.T) {
 
 	// A UDP flow on the same port: its stream's fixed target is the
 	// original destination.
-	u, err := (&net.Dialer{}).DialContext(deadline(t), "udp", l.Addr())
+	u, err := (&net.Dialer{}).DialContext(deadline(t), "udp", l.Address())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -443,7 +459,7 @@ func TestTransparent(t *testing.T) {
 	}
 
 	if !TransparentSupported() {
-		_, err := Listen(t.Context(), Config{Mode: Redirect}, f)
+		_, err := listenWith(t.Context(), Config{Mode: Transparent}, f)
 		if !errors.Is(err, ErrUnsupported) {
 			t.Fatalf("transparent without a platform: %v", err)
 		}
@@ -458,7 +474,7 @@ func TestProxyUDPIdle(t *testing.T) {
 		network := memnet.New()
 		f := &backend{}
 		l := start(t, Config{Clock: clk, Network: network, Mode: Proxy}, f)
-		ctl, err := network.Dial(t.Context(), "tcp", l.Addr())
+		ctl, err := network.Dial(t.Context(), "tcp", l.Address())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -503,7 +519,7 @@ func TestSourceFilter(t *testing.T) {
 		defer admit.Unlock()
 		return ok && a == netip.MustParseAddr("127.0.0.1")
 	}}, f)
-	c, err := (&net.Dialer{}).DialContext(deadline(t), "tcp", l.Addr())
+	c, err := (&net.Dialer{}).DialContext(deadline(t), "tcp", l.Address())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -521,7 +537,7 @@ func TestSourceFilter(t *testing.T) {
 	admit.Lock()
 	ok = true
 	admit.Unlock()
-	c, err = (&net.Dialer{}).DialContext(deadline(t), "tcp", l.Addr())
+	c, err = (&net.Dialer{}).DialContext(deadline(t), "tcp", l.Address())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -535,14 +551,14 @@ func TestTCPDrainKeepsAcceptedFlow(t *testing.T) {
 	l := start(t, Config{Network: network}, &backend{})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	c, err := network.Dial(ctx, "tcp", l.Addr())
+	c, err := network.Dial(ctx, "tcp", l.Address())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = c.Close() }()
 	readLine(t, c, "|")
-	done := l.Drain()
-	if extra, err := network.Dial(ctx, "tcp", l.Addr()); err == nil {
+	done := drain(l)
+	if extra, err := network.Dial(ctx, "tcp", l.Address()); err == nil {
 		_ = extra.Close()
 		t.Fatal("accepted a new connection after drain")
 	}
