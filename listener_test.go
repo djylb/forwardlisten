@@ -252,10 +252,19 @@ func TestProxy(t *testing.T) {
 	ctx := deadline(t)
 
 	checkSOCKS(ctx, t, l.Address(), f)
-	hc, err := (&net.Dialer{}).DialContext(ctx, "tcp", l.Address())
+	checkHTTPConnect(ctx, t, l.Address())
+	checkForwardedRequest(ctx, t, l.Address(), f)
+	t.Run("auth refused", func(t *testing.T) { checkAuthRefused(ctx, t, l.Address()) })
+}
+
+// checkHTTPConnect tunnels through an authenticated CONNECT and relays bytes.
+func checkHTTPConnect(ctx context.Context, t *testing.T, addr string) {
+	t.Helper()
+	hc, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = hc.Close() }()
 	_, _ = hc.Write([]byte("CONNECT 10.1.2.3:22 HTTP/1.1\r\nHost: 10.1.2.3:22\r\nProxy-Authorization: Basic dTpw\r\n\r\n"))
 	br := bufio.NewReader(hc)
 	resp, err := http.ReadResponse(br, nil)
@@ -268,10 +277,13 @@ func TestProxy(t *testing.T) {
 	if _, err = io.ReadFull(br, got); err != nil || string(got) != "10.1.2.3:22|h1" {
 		t.Fatalf("CONNECT relay %q %v", got, err)
 	}
-	_ = hc.Close()
+}
 
-	// A forwarded request goes to its host; the fake echoes the request.
-	pu := &url.URL{Scheme: "http", User: url.UserPassword("u", "p"), Host: l.Address()}
+// checkForwardedRequest sends a plain proxied request; the fake backend
+// records the host it was asked to dial.
+func checkForwardedRequest(ctx context.Context, t *testing.T, addr string, f *backend) {
+	t.Helper()
+	pu := &url.URL{Scheme: "http", User: url.UserPassword("u", "p"), Host: addr}
 	cl := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(pu)}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://plain.example:8080/x", nil)
 	if err != nil {
@@ -287,26 +299,28 @@ func TestProxy(t *testing.T) {
 	if !strings.Contains(tcp, "plain.example:8080") {
 		t.Fatalf("forwarded request not dialled to its host: %s (%v)", tcp, err)
 	}
+}
 
-	t.Run("auth refused", func(t *testing.T) {
-		if _, err := (&socks5.Dialer{ProxyAddr: l.Address()}).DialContext(ctx, "tcp", "example.com:80"); err == nil {
-			t.Fatal("socks5 without credentials accepted")
-		}
-		if _, err := (&socks5.Dialer{ProxyAddr: l.Address(), Username: "u", Password: "x"}).DialContext(ctx, "tcp", "example.com:80"); err == nil {
-			t.Fatal("socks5 with a wrong password accepted")
-		}
-		hc, err := (&net.Dialer{}).DialContext(ctx, "tcp", l.Address())
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = hc.Close() }()
-		_, _ = hc.Write([]byte("CONNECT 10.1.2.3:22 HTTP/1.1\r\nHost: 10.1.2.3:22\r\n\r\n"))
-		resp, err := http.ReadResponse(bufio.NewReader(hc), nil)
-		if err != nil || resp.StatusCode != http.StatusProxyAuthRequired {
-			t.Fatalf("CONNECT without credentials: %v %v", resp, err)
-		}
-		_ = resp.Body.Close()
-	})
+// checkAuthRefused expects SOCKS5 and HTTP clients without valid accounts to be refused.
+func checkAuthRefused(ctx context.Context, t *testing.T, addr string) {
+	t.Helper()
+	if _, err := (&socks5.Dialer{ProxyAddr: addr}).DialContext(ctx, "tcp", "example.com:80"); err == nil {
+		t.Fatal("socks5 without credentials accepted")
+	}
+	if _, err := (&socks5.Dialer{ProxyAddr: addr, Username: "u", Password: "x"}).DialContext(ctx, "tcp", "example.com:80"); err == nil {
+		t.Fatal("socks5 with a wrong password accepted")
+	}
+	hc, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = hc.Close() }()
+	_, _ = hc.Write([]byte("CONNECT 10.1.2.3:22 HTTP/1.1\r\nHost: 10.1.2.3:22\r\n\r\n"))
+	resp, err := http.ReadResponse(bufio.NewReader(hc), nil)
+	if err != nil || resp.StatusCode != http.StatusProxyAuthRequired {
+		t.Fatalf("CONNECT without credentials: %v %v", resp, err)
+	}
+	_ = resp.Body.Close()
 }
 
 func checkSOCKS(ctx context.Context, t *testing.T, addr string, f *backend) {
