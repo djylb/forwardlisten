@@ -75,7 +75,7 @@ func (d *backend) streams() []*echoPackets {
 	defer d.mu.Unlock()
 	return append([]*echoPackets(nil), d.packets...)
 }
-func (d *backend) DialPacket(context.Context) (socks5.PacketConn, error) {
+func (d *backend) DialPacket(_ context.Context) (socks5.PacketConn, error) {
 	if d.fail != nil {
 		return nil, d.fail
 	}
@@ -104,13 +104,13 @@ type echoConn struct {
 	prefix string
 }
 
-func (c *echoConn) LocalAddr() net.Addr              { return &net.UDPAddr{} }
-func (c *echoConn) RemoteAddr() net.Addr             { return &net.UDPAddr{} }
-func (c *echoConn) SetReadDeadline(time.Time) error  { return nil }
-func (c *echoConn) SetWriteDeadline(time.Time) error { return nil }
-func (c *echoConn) SetDeadline(time.Time) error      { return nil }
-func (c *echoConn) Close() error                     { return c.p.Close() }
-func (c *echoConn) Read(b []byte) (int, error)       { n, _, err := c.p.ReadFrom(b); return n, err }
+func (c *echoConn) LocalAddr() net.Addr                { return &net.UDPAddr{} }
+func (c *echoConn) RemoteAddr() net.Addr               { return &net.UDPAddr{} }
+func (c *echoConn) SetReadDeadline(_ time.Time) error  { return nil }
+func (c *echoConn) SetWriteDeadline(_ time.Time) error { return nil }
+func (c *echoConn) SetDeadline(_ time.Time) error      { return nil }
+func (c *echoConn) Close() error                       { return c.p.Close() }
+func (c *echoConn) Read(b []byte) (int, error)         { n, _, err := c.p.ReadFrom(b); return n, err }
 func (c *echoConn) Write(b []byte) (int, error) {
 	_, err := c.p.WriteTo(append([]byte(c.prefix), b...), netx.Addr{})
 	return len(b), err
@@ -398,7 +398,7 @@ func (f *fakeTransparent) Listen(ctx context.Context, network, addr string) (net
 	return (&net.ListenConfig{}).Listen(ctx, network, addr)
 }
 
-func (f *fakeTransparent) OriginalDestination(net.Conn) (netip.AddrPort, bool, error) {
+func (f *fakeTransparent) OriginalDestination(_ net.Conn) (netip.AddrPort, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.n++
