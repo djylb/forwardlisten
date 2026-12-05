@@ -63,7 +63,8 @@ func TestPairBind(t *testing.T) {
 	}{
 		{":0", ErrAddressInUse, 2, true},
 		{":1234", ErrAddressInUse, 1, false},
-		{":0", os.ErrPermission, 1, false},
+		{":0", os.ErrPermission, 2, true},
+		{":1234", os.ErrPermission, 1, false},
 	} {
 		network := memnet.New()
 		var tried []string

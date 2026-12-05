@@ -179,6 +179,10 @@ func (l *Listener) open(ctx context.Context) error {
 }
 
 // Bound ephemeral pair search independently of the longer-lived bind retry.
+// For port 0 the TCP side picks the port and any failure to bind UDP on it
+// tries another: the port is ours, not the caller's, and besides a
+// conflict it may lie in a range reserved for UDP only (Windows excluded
+// port ranges refuse it with WSAEACCES).
 const ephemeralAttempts = 32
 
 func listenPair[U io.Closer](ctx context.Context, addr string, tcp func(string) (net.Listener, error), udp func(string) (U, error)) (net.Listener, U, error) {
@@ -197,7 +201,7 @@ func listenPair[U io.Closer](ctx context.Context, addr string, tcp func(string) 
 			return ln, u, nil
 		}
 		_ = ln.Close()
-		if port != "0" || attempt == ephemeralAttempts || !errors.Is(&BindError{Err: err, Address: addr}, ErrAddressInUse) {
+		if port != "0" || attempt == ephemeralAttempts {
 			return nil, zero, err
 		}
 	}
