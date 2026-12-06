@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -412,4 +413,96 @@ func TestAcceptFailureReleasesReservation(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = pc.Close()
+}
+
+// exclusionNet models per-protocol reserved ranges with sequential system
+// picks, as Windows does: TCP picks walk through a range UDP refuses.
+type exclusionNet struct {
+	*memnet.Net
+	next    map[string]int
+	refused map[string]func(int) bool
+	tries   int
+}
+
+func (n *exclusionNet) bind(network, addr string) (string, error) {
+	n.tries++
+	host, p, _ := net.SplitHostPort(addr)
+	port, _ := strconv.Atoi(p)
+	if port == 0 {
+		// A system pick skips the protocol's own reserved ports.
+		for port = n.next[network]; port <= 65535 && n.refused[network](port); port++ {
+		}
+		if port > 65535 {
+			return "", os.ErrPermission
+		}
+		n.next[network] = port + 1
+	} else if n.refused[network](port) {
+		return "", os.ErrPermission
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port)), nil
+}
+
+func (n *exclusionNet) Listen(ctx context.Context, network, addr string) (net.Listener, error) {
+	a, err := n.bind(network, addr)
+	if err != nil {
+		return nil, err
+	}
+	return n.Net.Listen(ctx, network, a)
+}
+
+func (n *exclusionNet) ListenPacket(ctx context.Context, network, addr string) (net.PacketConn, error) {
+	a, err := n.bind(network, addr)
+	if err != nil {
+		return nil, err
+	}
+	return n.Net.ListenPacket(ctx, network, a)
+}
+
+func TestPairBindExcludedRange(t *testing.T) {
+	inUDPRange := func(p int) bool { return p >= 64000 && p < 64300 }
+	never := func(int) bool { return false }
+	high := func(p int) bool { return p >= 60000 }
+	low := func(p int) bool { return p < 60000 }
+	for _, tc := range []struct {
+		name     string
+		addr     string
+		udp, tcp func(int) bool
+		tries    int
+		ok       bool
+	}{
+		{"udp picks around tcp walk", "127.0.0.1:0", inUDPRange, never, 4, true},
+		{"tcp picks around udp walk", "127.0.0.1:0", never, inUDPRange, 2, true},
+		{"bounded", "127.0.0.1:0", high, low, 2 * ephemeralAttempts, false},
+		{"fixed port not retried", "127.0.0.1:64001", inUDPRange, never, 2, false},
+	} {
+		n := &exclusionNet{
+			Net:     memnet.New(),
+			next:    map[string]int{"tcp": 64000, "udp": 50000},
+			refused: map[string]func(int) bool{"tcp": tc.tcp, "udp": tc.udp},
+		}
+		l, err := listenWith(t.Context(), Config{Mode: TCPUDP, Address: tc.addr, Network: n}, &backend{})
+		if tc.ok != (err == nil) {
+			t.Fatal(tc.name, err)
+		}
+		if err == nil {
+			if _, p, _ := net.SplitHostPort(l.Address()); inUDPRange(mustAtoi(t, p)) {
+				t.Fatal(tc.name, "paired inside excluded range", l.Address())
+			}
+			_ = l.Close()
+		} else if !errors.Is(err, os.ErrPermission) {
+			t.Fatal(tc.name, err)
+		}
+		if n.tries != tc.tries {
+			t.Fatal(tc.name, "tries", n.tries)
+		}
+	}
+}
+
+func mustAtoi(t *testing.T, s string) int {
+	t.Helper()
+	v, err := strconv.Atoi(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
 }

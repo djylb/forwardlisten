@@ -145,7 +145,7 @@ func (l *Listener) open(ctx context.Context) error {
 	case UDP:
 		pc, err = udp(addr)
 	case Proxy, TCPUDP:
-		l.tcp, pc, err = listenPair(ctx, addr, tcp, udp)
+		l.tcp, pc, err = listenPair(ctx, addr, tcp, udp, net.PacketConn.LocalAddr)
 	case Transparent:
 		if l.cfg.Transparent == nil {
 			l.cfg.Transparent = systemTransparent(l.cfg)
@@ -154,7 +154,7 @@ func (l *Listener) open(ctx context.Context) error {
 			return ErrUnsupported
 		}
 		tn := l.cfg.Transparent
-		l.tcp, l.udp, err = listenPair(ctx, addr, func(a string) (net.Listener, error) { return tn.Listen(ctx, "tcp", a) }, func(a string) (net.Listener, error) { return tn.ListenUDP(ctx, a) })
+		l.tcp, l.udp, err = listenPair(ctx, addr, func(a string) (net.Listener, error) { return tn.Listen(ctx, "tcp", a) }, func(a string) (net.Listener, error) { return tn.ListenUDP(ctx, a) }, net.Listener.Addr)
 	default:
 		return ErrUnsupported
 	}
@@ -178,29 +178,50 @@ func (l *Listener) open(ctx context.Context) error {
 	return nil
 }
 
-// Bound ephemeral pair search independently of the longer-lived bind retry.
-// For port 0 the TCP side picks the port and any failure to bind UDP on it
-// tries another: the port is ours, not the caller's, and besides a
-// conflict it may lie in a range reserved for UDP only (Windows excluded
-// port ranges refuse it with WSAEACCES).
+// ephemeralAttempts bounds the port-0 pair search independently of the
+// longer-lived bind retry.
+//
+// For port 0 one protocol lets the system pick the port and the other binds
+// the same number; when that second bind fails the port is ours, not the
+// caller's, so the pair is dropped and another tried. The picking protocol
+// alternates: each system pick avoids only its own protocol's reserved
+// ranges (Windows excluded port ranges are per protocol and refuse the
+// other protocol with WSAEACCES), and Windows hands out ephemeral ports
+// sequentially, so a run of picks by one protocol can walk straight through
+// a range the other one excludes.
 const ephemeralAttempts = 32
 
-func listenPair[U io.Closer](ctx context.Context, addr string, tcp func(string) (net.Listener, error), udp func(string) (U, error)) (net.Listener, U, error) {
+// listenPair binds a TCP listener and its UDP companion on one address.
+// udpAddr reports the bound address of the UDP side.
+func listenPair[U io.Closer](ctx context.Context, addr string, tcp func(string) (net.Listener, error), udp func(string) (U, error), udpAddr func(U) net.Addr) (net.Listener, U, error) {
 	var zero U
 	_, port, _ := net.SplitHostPort(addr)
 	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, zero, err
 		}
-		ln, err := tcp(addr)
-		if err != nil {
-			return nil, zero, err
+		var (
+			ln  net.Listener
+			u   U
+			err error
+		)
+		if port != "0" || attempt%2 == 1 {
+			if ln, err = tcp(addr); err != nil {
+				return nil, zero, err
+			}
+			if u, err = udp(ln.Addr().String()); err == nil {
+				return ln, u, nil
+			}
+			_ = ln.Close()
+		} else {
+			if u, err = udp(addr); err != nil {
+				return nil, zero, err
+			}
+			if ln, err = tcp(udpAddr(u).String()); err == nil {
+				return ln, u, nil
+			}
+			_ = u.Close()
 		}
-		u, err := udp(ln.Addr().String())
-		if err == nil {
-			return ln, u, nil
-		}
-		_ = ln.Close()
 		if port != "0" || attempt == ephemeralAttempts {
 			return nil, zero, err
 		}
