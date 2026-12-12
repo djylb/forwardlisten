@@ -41,7 +41,7 @@ func (d *backend) DialContext(_ context.Context, network, to string) (net.Conn, 
 	if d.fail != nil {
 		return nil, d.fail
 	}
-	if network == "udp" {
+	if network == string(UDP) {
 		p := d.newPackets()
 		return &echoConn{p: p, prefix: to + "|"}, nil
 	}
@@ -178,7 +178,7 @@ func TestUDPFlowsAndIdle(t *testing.T) {
 	dst := memAddr(l.Address())
 	cs := make([]net.PacketConn, 0, 2)
 	for range 2 {
-		c, err := network.ListenPacket(t.Context(), "udp", "127.0.0.1:0")
+		c, err := network.ListenPacket(t.Context(), string(UDP), "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -406,7 +406,7 @@ func (f *fakeTransparent) OriginalDestination(_ net.Conn) (netip.AddrPort, bool,
 }
 
 func (f *fakeTransparent) ListenUDP(ctx context.Context, addr string) (net.Listener, error) {
-	pc, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp", addr)
+	pc, err := (&net.ListenConfig{}).ListenPacket(ctx, string(UDP), addr)
 	if err != nil {
 		return nil, err
 	}
@@ -460,7 +460,7 @@ func TestTransparent(t *testing.T) {
 
 	// A UDP flow on the same port: its stream's fixed target is the
 	// original destination.
-	u, err := (&net.Dialer{}).DialContext(deadline(t), "udp", l.Address())
+	u, err := (&net.Dialer{}).DialContext(deadline(t), string(UDP), l.Address())
 	if err != nil {
 		t.Fatal(err)
 	}

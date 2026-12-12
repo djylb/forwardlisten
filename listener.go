@@ -201,31 +201,55 @@ func listenPair[U io.Closer](ctx context.Context, addr string, tcp func(string) 
 			return nil, zero, err
 		}
 		var (
-			ln  net.Listener
-			u   U
-			err error
+			ln    net.Listener
+			u     U
+			final bool
+			err   error
 		)
 		if port != "0" || attempt%2 == 1 {
-			if ln, err = tcp(addr); err != nil {
-				return nil, zero, err
-			}
-			if u, err = udp(ln.Addr().String()); err == nil {
-				return ln, u, nil
-			}
-			_ = ln.Close()
+			ln, u, final, err = tcpFirst(addr, tcp, udp)
 		} else {
-			if u, err = udp(addr); err != nil {
-				return nil, zero, err
-			}
-			if ln, err = tcp(udpAddr(u).String()); err == nil {
-				return ln, u, nil
-			}
-			_ = u.Close()
+			ln, u, final, err = udpFirst(addr, tcp, udp, udpAddr)
 		}
-		if port != "0" || attempt == ephemeralAttempts {
+		if err == nil {
+			return ln, u, nil
+		}
+		if final || port != "0" || attempt == ephemeralAttempts {
 			return nil, zero, err
 		}
 	}
+}
+
+// tcpFirst binds TCP on addr, then UDP on the address TCP got. final reports
+// that the first bind failed, which ends the search; a failed second bind
+// releases the first and leaves the retry to the caller.
+func tcpFirst[U io.Closer](addr string, tcp func(string) (net.Listener, error), udp func(string) (U, error)) (net.Listener, U, bool, error) {
+	var zero U
+	ln, err := tcp(addr)
+	if err != nil {
+		return nil, zero, true, err
+	}
+	u, err := udp(ln.Addr().String())
+	if err != nil {
+		_ = ln.Close()
+		return nil, zero, false, err
+	}
+	return ln, u, false, nil
+}
+
+// udpFirst is tcpFirst with the protocols swapped.
+func udpFirst[U io.Closer](addr string, tcp func(string) (net.Listener, error), udp func(string) (U, error), udpAddr func(U) net.Addr) (net.Listener, U, bool, error) {
+	var zero U
+	u, err := udp(addr)
+	if err != nil {
+		return nil, zero, true, err
+	}
+	ln, err := tcp(udpAddr(u).String())
+	if err != nil {
+		_ = u.Close()
+		return nil, zero, false, err
+	}
+	return ln, u, false, nil
 }
 
 func (l *Listener) start() error {

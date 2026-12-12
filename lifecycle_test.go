@@ -222,7 +222,7 @@ func TestReadyAndPendingDial(t *testing.T) {
 
 func udpClient(t *testing.T, network *memnet.Net) net.PacketConn {
 	t.Helper()
-	p, err := network.ListenPacket(t.Context(), "udp", defaultAddress)
+	p, err := network.ListenPacket(t.Context(), string(UDP), defaultAddress)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,7 +266,7 @@ func TestUDPDrainAndLimit(t *testing.T) {
 		}
 		clk.Advance(time.Second)
 		<-done
-		pc, err := network.ListenPacket(t.Context(), "udp", l.Address())
+		pc, err := network.ListenPacket(t.Context(), string(UDP), l.Address())
 		if err != nil {
 			t.Fatal("UDP still bound", err)
 		}
@@ -408,7 +408,7 @@ func TestAcceptFailureReleasesReservation(t *testing.T) {
 	case <-deadline(t).Done():
 		t.Fatal("no accept notification")
 	}
-	pc, err := network.ListenPacket(t.Context(), "udp", l.Address())
+	pc, err := network.ListenPacket(t.Context(), string(UDP), l.Address())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -424,14 +424,22 @@ type exclusionNet struct {
 	tries   int
 }
 
+// firstOpen is the first port from the protocol's cursor it does not refuse.
+func (n *exclusionNet) firstOpen(network string) int {
+	port := n.next[network]
+	for port <= 65535 && n.refused[network](port) {
+		port++
+	}
+	return port
+}
+
 func (n *exclusionNet) bind(network, addr string) (string, error) {
 	n.tries++
 	host, p, _ := net.SplitHostPort(addr)
 	port, _ := strconv.Atoi(p)
 	if port == 0 {
 		// A system pick skips the protocol's own reserved ports.
-		for port = n.next[network]; port <= 65535 && n.refused[network](port); port++ {
-		}
+		port = n.firstOpen(network)
 		if port > 65535 {
 			return "", os.ErrPermission
 		}
@@ -470,15 +478,15 @@ func TestPairBindExcludedRange(t *testing.T) {
 		tries    int
 		ok       bool
 	}{
-		{"udp picks around tcp walk", "127.0.0.1:0", inUDPRange, never, 4, true},
-		{"tcp picks around udp walk", "127.0.0.1:0", never, inUDPRange, 2, true},
-		{"bounded", "127.0.0.1:0", high, low, 2 * ephemeralAttempts, false},
+		{"udp picks around tcp walk", defaultAddress, inUDPRange, never, 4, true},
+		{"tcp picks around udp walk", defaultAddress, never, inUDPRange, 2, true},
+		{"bounded", defaultAddress, high, low, 2 * ephemeralAttempts, false},
 		{"fixed port not retried", "127.0.0.1:64001", inUDPRange, never, 2, false},
 	} {
 		n := &exclusionNet{
 			Net:     memnet.New(),
-			next:    map[string]int{"tcp": 64000, "udp": 50000},
-			refused: map[string]func(int) bool{"tcp": tc.tcp, "udp": tc.udp},
+			next:    map[string]int{"tcp": 64000, string(UDP): 50000},
+			refused: map[string]func(int) bool{"tcp": tc.tcp, string(UDP): tc.udp},
 		}
 		l, err := listenWith(t.Context(), Config{Mode: TCPUDP, Address: tc.addr, Network: n}, &backend{})
 		if tc.ok != (err == nil) {
