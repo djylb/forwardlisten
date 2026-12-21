@@ -2,8 +2,8 @@ package forwardlisten
 
 import (
 	"context"
-	"fmt"
 	"net"
+	"strconv"
 	"testing"
 
 	"github.com/djylb/netx/socks5"
@@ -20,14 +20,15 @@ func FuzzAuditValidConfig(f *testing.F) {
 		if emptyHost {
 			host = ""
 		}
-		cfg := Config{Dialer: &net.Dialer{}, Mode: mode, Address: net.JoinHostPort(host, fmt.Sprint(listenPort))}
+		port := strconv.FormatUint(uint64(listenPort), 10)
+		cfg := Config{Dialer: &net.Dialer{}, Mode: mode, Address: net.JoinHostPort(host, port)}
 		if mode != Proxy && mode != Transparent {
-			cfg.Target = net.JoinHostPort("192.0.2.1", fmt.Sprint(max(targetPort, 1)))
+			cfg.Target = net.JoinHostPort("192.0.2.1", strconv.FormatUint(uint64(max(targetPort, 1)), 10))
 		}
 		if err := cfg.defaults(); err != nil {
 			t.Fatal(err)
 		}
-		if cfg.Address != net.JoinHostPort("127.0.0.1", fmt.Sprint(listenPort)) {
+		if cfg.Address != net.JoinHostPort("127.0.0.1", port) {
 			t.Fatal("loopback default changed the requested port")
 		}
 		address, target := cfg.Address, cfg.Target

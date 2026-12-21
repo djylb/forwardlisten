@@ -238,8 +238,10 @@ func packetRoundTrip(t *testing.T, c net.PacketConn, dst net.Addr, msg string) {
 
 type memAddr string
 
-func (memAddr) Network() string  { return "udp" }
+func (memAddr) Network() string  { return string(UDP) }
 func (a memAddr) String() string { return string(a) }
+
+const testHTTPScheme = "http"
 
 // proxy: SOCKS5 CONNECT, UDP ASSOCIATE (one addressed stream), HTTP
 // CONNECT and a forwarded request on one port, the target from the
@@ -283,7 +285,7 @@ func checkHTTPConnect(ctx context.Context, t *testing.T, addr string) {
 // records the host it was asked to dial.
 func checkForwardedRequest(ctx context.Context, t *testing.T, addr string, f *backend) {
 	t.Helper()
-	pu := &url.URL{Scheme: "http", User: url.UserPassword("u", "p"), Host: addr}
+	pu := &url.URL{Scheme: testHTTPScheme, User: url.UserPassword("u", "p"), Host: addr}
 	cl := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(pu)}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://plain.example:8080/x", nil)
 	if err != nil {

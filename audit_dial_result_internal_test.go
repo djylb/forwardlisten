@@ -10,6 +10,11 @@ import (
 	"github.com/djylb/netx/socks5"
 )
 
+var (
+	errAuditTransportSetup = errors.New("transport setup did not finish")
+	errAuditPacketSetup    = errors.New("packet setup did not finish")
+)
+
 // These are application callback results, not network inputs. A failed
 // transport setup may still return an acquired resource that needs closing.
 type auditResultConn struct {
@@ -37,18 +42,17 @@ func (d auditPacketDialer) DialPacket(context.Context) (socks5.PacketConn, error
 }
 
 func TestAuditDialErrorReleasesConnection(t *testing.T) {
-	for _, mode := range []string{"tcp", "udp", "http", "socks"} {
+	for _, mode := range []string{string(TCP), string(UDP), testHTTPScheme, "socks"} {
 		t.Run(mode, func(t *testing.T) {
 			remote := new(auditResultConn)
-			cause := errors.New("transport setup did not finish")
 			observed := 0
 			cfg := Config{
 				Dialer: dialFunc(func(context.Context, string, string) (net.Conn, error) {
-					return remote, cause
+					return remote, errAuditTransportSetup
 				}),
 				OnDialError: func(err error) {
 					observed++
-					if !errors.Is(err, cause) {
+					if !errors.Is(err, errAuditTransportSetup) {
 						t.Errorf("lost dial cause: %v", err)
 					}
 				},
@@ -58,11 +62,11 @@ func TestAuditDialErrorReleasesConnection(t *testing.T) {
 			}
 			l := &Listener{cfg: cfg}
 			switch mode {
-			case "tcp":
+			case string(TCP):
 				l.serveTCP(t.Context(), nil)
-			case "udp":
+			case string(UDP):
 				l.serveUDP(t.Context(), nil)
-			case "http":
+			case testHTTPScheme:
 				_, _ = l.newProxy(nil).http.Dial(t.Context(), new(httpproxy.Request))
 			case "socks":
 				_, _ = l.newProxy(nil).socks.Dial(t.Context(), new(socks5.Request))
@@ -75,18 +79,21 @@ func TestAuditDialErrorReleasesConnection(t *testing.T) {
 }
 
 func TestAuditProxyRejectsMissingConnection(t *testing.T) {
-	for _, kind := range []string{"nil", "typed_nil"} {
-		t.Run(kind, func(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		result net.Conn
+	}{
+		{name: "nil", result: nil},
+		{name: "typed_nil", result: (*auditResultConn)(nil)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			defer func() {
 				if p := recover(); p != nil {
 					t.Errorf("missing callback result must produce an error, panicked: %v", p)
 				}
 			}()
 			l := &Listener{cfg: Config{Dialer: dialFunc(func(context.Context, string, string) (net.Conn, error) {
-				if kind == "typed_nil" {
-					return (*auditResultConn)(nil), nil
-				}
-				return nil, nil
+				return tc.result, nil
 			})}}
 			if err := l.cfg.defaults(); err != nil {
 				t.Fatal(err)
@@ -101,13 +108,12 @@ func TestAuditProxyRejectsMissingConnection(t *testing.T) {
 
 func TestAuditPacketDialErrorReleasesConnection(t *testing.T) {
 	remote := new(auditResultPacket)
-	cause := errors.New("packet setup did not finish")
-	l := &Listener{cfg: Config{Dialer: auditPacketDialer{packet: remote, err: cause}}}
+	l := &Listener{cfg: Config{Dialer: auditPacketDialer{packet: remote, err: errAuditPacketSetup}}}
 	if err := l.cfg.defaults(); err != nil {
 		t.Fatal(err)
 	}
 	packet, err := l.newProxy(nil).socks.DialPacket(t.Context(), new(socks5.Request))
-	if packet != nil || !errors.Is(err, cause) || remote.closes != 1 {
+	if packet != nil || !errors.Is(err, errAuditPacketSetup) || remote.closes != 1 {
 		t.Fatalf("dial = (%T, %v), closes = %d; want original error and one close", packet, err, remote.closes)
 	}
 }

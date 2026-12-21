@@ -89,7 +89,7 @@ func TestPairBind(t *testing.T) {
 			t.Fatalf("tried %v", tried)
 		}
 		for _, a := range tried {
-			ln, err := network.Listen(t.Context(), "tcp", a)
+			ln, err := network.Listen(t.Context(), string(TCP), a)
 			if err != nil {
 				t.Fatal("TCP still bound", a, err)
 			}
@@ -120,7 +120,7 @@ func TestReservationAndGroupRollback(t *testing.T) {
 			}
 			go func() {
 				defer close(done)
-				c, err := network.Dial(t.Context(), "tcp", first)
+				c, err := network.Dial(t.Context(), string(TCP), first)
 				dialErr = err
 				if err == nil {
 					_ = c.Close()
@@ -142,7 +142,7 @@ func TestReservationAndGroupRollback(t *testing.T) {
 			t.Fatalf("reservations %v", calls)
 		}
 		for _, addr := range []string{first, calls[2]} {
-			ln, err := network.Listen(t.Context(), "tcp", addr)
+			ln, err := network.Listen(t.Context(), string(TCP), addr)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -192,7 +192,7 @@ func TestReadyAndPendingDial(t *testing.T) {
 		l := start(t, Config{Network: network, Ready: ready}, d)
 		peer := make(chan net.Conn, 1)
 		go func() {
-			c, err := network.Dial(t.Context(), "tcp", l.Address())
+			c, err := network.Dial(t.Context(), string(TCP), l.Address())
 			if err != nil {
 				t.Error(err)
 			}
@@ -278,7 +278,7 @@ func TestReservationConflict(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		addr := "localhost:1234"
 		network := memnet.New()
-		held, err := network.Listen(t.Context(), "tcp", addr)
+		held, err := network.Listen(t.Context(), string(TCP), addr)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -364,7 +364,7 @@ func TestProxyCapabilities(t *testing.T) {
 	l := start(t, Config{Mode: Proxy}, dialFunc(new(backend).DialContext))
 	ctx := deadline(t)
 	d := socks5.Dialer{ProxyAddr: l.Address(), SOCKS4: true}
-	c, err := d.DialContext(ctx, "tcp", "service.test:80")
+	c, err := d.DialContext(ctx, string(TCP), "service.test:80")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -485,8 +485,8 @@ func TestPairBindExcludedRange(t *testing.T) {
 	} {
 		n := &exclusionNet{
 			Net:     memnet.New(),
-			next:    map[string]int{"tcp": 64000, string(UDP): 50000},
-			refused: map[string]func(int) bool{"tcp": tc.tcp, string(UDP): tc.udp},
+			next:    map[string]int{string(TCP): 64000, string(UDP): 50000},
+			refused: map[string]func(int) bool{string(TCP): tc.tcp, string(UDP): tc.udp},
 		}
 		l, err := listenWith(t.Context(), Config{Mode: TCPUDP, Address: tc.addr, Network: n}, &backend{})
 		if tc.ok != (err == nil) {
