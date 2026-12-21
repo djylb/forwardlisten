@@ -34,6 +34,8 @@ const (
 // requests the backend's own fixed destination. UDP connections must preserve
 // each datagram (including empty ones) and report a UDP LocalAddr.
 // A *net.Dialer can be used directly with explicit destinations.
+// The listener owns a returned connection, including one returned with an
+// error. A nil connection with no error is treated as a failed dial.
 type Dialer interface {
 	DialContext(ctx context.Context, network, address string) (net.Conn, error)
 }
@@ -41,6 +43,7 @@ type Dialer interface {
 // PacketDialer is an optional additional capability of a Dialer. Proxy mode
 // refuses UDP ASSOCIATE when it is absent. Each association owns its outbound
 // connection. Names remain unresolved until the backend handles the packet.
+// Returned connections follow the same ownership rules as Dialer.
 type PacketDialer interface {
 	DialPacket(ctx context.Context) (socks5.PacketConn, error)
 }

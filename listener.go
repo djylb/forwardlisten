@@ -449,7 +449,7 @@ func (l *Listener) serveTCP(ctx context.Context, c net.Conn) {
 		}
 		target = netip.AddrPortFrom(dst.Addr().Unmap(), dst.Port()).String()
 	}
-	remote, err := l.cfg.Dialer.DialContext(ctx, "tcp", target)
+	remote, err := normalizeDialResult(l.cfg.Dialer.DialContext(ctx, "tcp", target))
 	if err != nil {
 		l.fail(err)
 		return
@@ -471,7 +471,7 @@ func (l *Listener) serveUDP(ctx context.Context, c net.Conn) {
 	defer cancel(nil)
 	timer := l.cfg.Clock.AfterFunc(l.cfg.UDPIdle, func() { cancel(netx.ErrRelayIdle) })
 	defer timer.Stop()
-	remote, err := l.cfg.Dialer.DialContext(ctx, "udp", target)
+	remote, err := normalizeDialResult(l.cfg.Dialer.DialContext(ctx, "udp", target))
 	if err != nil {
 		l.fail(err)
 		return

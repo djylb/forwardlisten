@@ -49,7 +49,7 @@ func (l *Listener) newProxy(socket net.PacketConn) *proxyServer {
 		h.Auth = []httpproxy.Authenticator{httpproxy.BasicAuth{Check: check}}
 	}
 	dial := func(ctx context.Context, c net.Conn, dst netx.Addr) (net.Conn, error) {
-		remote, err := l.cfg.Dialer.DialContext(ctx, "tcp", dst.String())
+		remote, err := normalizeDialResult(l.cfg.Dialer.DialContext(ctx, "tcp", dst.String()))
 		if err != nil {
 			l.fail(err)
 			return nil, err
@@ -78,7 +78,7 @@ func (l *Listener) newProxy(socket net.PacketConn) *proxyServer {
 		var pc socks5.PacketConn
 		err := ErrUnsupported
 		if d, ok := l.cfg.Dialer.(PacketDialer); ok {
-			pc, err = d.DialPacket(ctx)
+			pc, err = normalizeDialResult(d.DialPacket(ctx))
 		}
 		if err != nil {
 			l.fail(err)
