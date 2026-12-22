@@ -18,6 +18,7 @@ import (
 // Listener owns the bound sockets, their reservation and the admitted flows.
 type Listener struct {
 	groupReady <-chan struct{}
+	onRelease  func(*Listener) // after the sockets and the reservation are released
 
 	cfg       Config
 	acceptErr error
@@ -41,12 +42,13 @@ type Listener struct {
 // completes, Close is called or accepting fails. A failed setup releases all
 // acquisitions.
 func Listen(ctx context.Context, cfg Config) (*Listener, error) {
-	return listen(ctx, cfg, nil)
+	return listen(ctx, cfg, nil, nil)
 }
 
-// ListenGroup binds a set of listeners transactionally. Results follow the
+// ListenGroup binds several listeners transactionally. Results follow the
 // input order and can be drained individually. No member admits a flow
-// until all binds succeed and its own Ready gate opens.
+// until all binds succeed and its own Ready gate opens. Use a Set to keep
+// the listeners that opened when others fail.
 func ListenGroup(ctx context.Context, configs []Config) ([]*Listener, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -54,7 +56,7 @@ func ListenGroup(ctx context.Context, configs []Config) ([]*Listener, error) {
 	ready := make(chan struct{})
 	listeners := make([]*Listener, 0, len(configs))
 	for _, cfg := range configs {
-		l, err := listen(ctx, cfg, ready)
+		l, err := listen(ctx, cfg, ready, nil)
 		if err != nil {
 			closeListeners(listeners)
 			return nil, err
@@ -73,18 +75,20 @@ func ListenGroup(ctx context.Context, configs []Config) ([]*Listener, error) {
 
 func closeListeners(listeners []*Listener) {
 	for _, l := range listeners {
-		_ = l.Close()
+		if l != nil {
+			_ = l.Close()
+		}
 	}
 }
 
-func listen(ctx context.Context, cfg Config, ready <-chan struct{}) (*Listener, error) {
+func listen(ctx context.Context, cfg Config, ready <-chan struct{}, onRelease func(*Listener)) (*Listener, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if err := cfg.defaults(); err != nil {
 		return nil, err
 	}
-	l := &Listener{cfg: cfg, groupReady: ready, closed: make(chan struct{})}
+	l := &Listener{cfg: cfg, groupReady: ready, onRelease: onRelease, closed: make(chan struct{})}
 	if cfg.Scope == nil {
 		l.sc = lifecycle.New(ctx, lifecycle.CancelOnError())
 	} else {
@@ -429,6 +433,9 @@ func (l *Listener) Close() error {
 		l.release()
 	}
 	l.closeErr = errors.Join(errs...)
+	if l.onRelease != nil {
+		l.onRelease(l)
+	}
 	return l.closeErr
 }
 

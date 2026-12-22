@@ -40,10 +40,40 @@ An empty listening address selects an ephemeral loopback port. Set an explicit h
 
 Use `ListenGroup` to bind several endpoints together. It releases every successful bind if a later member fails. Returned listeners correspond to the configuration order and can be retired separately. A `Ready` channel can delay admission further until the application publishes its configuration. `Reserve` integrates application port ownership. Its release function runs after socket closure, including during rollback. When the actual address differs, the listener acquires it before releasing the requested address.
 
+Use a `Set` when a busy port must not stop the others, for example to serve a port range. See below.
+
 `Drain` stops admission and lets established flows finish. Established UDP peers can still send and receive. `Done` closes after workers finish and sockets and reservations are released, however the listener stopped. `Err` then reports the accept error that stopped an active listener, or nil after `Close`, `Drain` or cancellation. `Close` cancels pending work and waits for socket and reservation release. Dialers must honor cancellation. Use `Done` to join the workers. The context passed to `Listen` owns the listener unless an explicit `Scope` owns it.
+
+## Independent listeners
+
+A `Set` keeps the listeners that opened, remembers why the others did not, and retries them.
+
+```go
+set, err := forwardlisten.NewSet(ctx, forwardlisten.SetConfig{
+    OnChange: func(changed []*forwardlisten.Member) { /* read Status again */ },
+})
+if err != nil {
+    return err
+}
+defer set.Close()
+
+members, err := set.Add(ctx, configs...)
+if err != nil {
+    return err // invalid configuration or cancellation: nothing was added
+}
+for _, m := range members {
+    if st := m.Status(); st.Err != nil {
+        fmt.Println(st.Requested, st.Mode, st.Err, st.RetryAt)
+    }
+}
+```
+
+A bind failure is a member's status, not an error of `Add`. A member whose address is in use, or whose listener stopped accepting, is attempted again every `RetryInterval`, five seconds by default. Other failures, such as a missing privilege or an exhausted descriptor limit, wait for `Retry`, which attempts every member that is not listening. A set does not limit its size: compare it with the descriptor limit first, because a set that takes every descriptor leaves none for flows. Configure TCP and UDP as separate members to keep one protocol when the other is taken, or as one `TCPUDP` member to require both.
+
+`OnChange` reports members that opened, failed or failed for another reason, together when they change together. To change a running set, `Add` new members and `Drain` or `Close` old ones; the rest are untouched. `Set.Drain`, `Set.Close` and `Set.Done` act on all members as they do on a single listener.
 
 ## Bind recovery and platform support
 
-Bind and reservation failures wrap their cause in `*BindError`, which records the address. Use `errors.Is(err, forwardlisten.ErrAddressInUse)` to recognize port conflicts across platforms, and schedule a later `Listen` for them. A reservation callback can return that sentinel for a temporarily held port. Invalid configuration matches `ErrInvalid`; an unavailable mode or capability matches `ErrUnsupported` and `errors.ErrUnsupported`.
+Bind and reservation failures wrap their cause in `*BindError`, which records the address. Use `errors.Is(err, forwardlisten.ErrAddressInUse)` to recognize port conflicts across platforms. A `Set` retries them; after a plain `Listen`, schedule a later one. A reservation callback can return that sentinel for a temporarily held port. Invalid configuration matches `ErrInvalid`; an unavailable mode or capability matches `ErrUnsupported` and `errors.ErrUnsupported`.
 
 The built-in transparent sockets require Linux transparent-proxy privileges and matching firewall routing. `TransparentSupported` reports platform support. Applications can inject a `TransparentBackend` for another redirection backend and `Network` for their own ordinary listening sockets. TCP, UDP and proxy modes use the standard network stack by default.

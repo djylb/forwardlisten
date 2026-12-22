@@ -2,6 +2,7 @@ package forwardlisten_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -64,4 +65,33 @@ func ExampleListenGroup() {
 	// Output:
 	// 0
 	// 0
+}
+
+func ExampleSet() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	taken, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	defer func() { _ = taken.Close() }()
+
+	set, err := forwardlisten.NewSet(ctx, forwardlisten.SetConfig{})
+	if err != nil {
+		panic(err)
+	}
+	defer func() { _ = set.Close() }()
+	members, err := set.Add(ctx,
+		forwardlisten.Config{Dialer: &net.Dialer{}, Target: "localhost:9000"},
+		forwardlisten.Config{Dialer: &net.Dialer{}, Target: "localhost:9001", Address: taken.Addr().String()},
+	)
+	if err != nil {
+		panic(err)
+	}
+	for _, m := range members {
+		fmt.Println(errors.Is(m.Status().Err, forwardlisten.ErrAddressInUse))
+	}
+	// Output:
+	// false
+	// true
 }
