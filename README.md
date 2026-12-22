@@ -68,9 +68,9 @@ for _, m := range members {
 }
 ```
 
-A bind failure is a member's status, not an error of `Add`. A member whose address is in use, or whose listener stopped accepting, is attempted again every `RetryInterval`, five seconds by default. Other failures, such as a missing privilege or an exhausted descriptor limit, wait for `Retry`, which attempts every member that is not listening. A set does not limit its size: compare it with the descriptor limit first, because a set that takes every descriptor leaves none for flows. Configure TCP and UDP as separate members to keep one protocol when the other is taken, or as one `TCPUDP` member to require both.
+A bind failure is a member's status, not an error of `Add`. A member whose address is in use, or whose listener failed while serving, is attempted again every `RetryInterval`, five seconds by default. Other failures, such as a missing privilege or an exhausted descriptor limit, wait for `Retry`, which attempts every member that is not listening. A set does not limit its size: compare it with the descriptor limit first, because a set that takes every descriptor leaves none for flows. Configure TCP and UDP as separate members to keep one protocol when the other is taken, or as one `TCPUDP` member to require both.
 
-`OnChange` reports members that opened, failed or failed for another reason, together when they change together. To change a running set, `Add` new members and `Drain` or `Close` old ones; the rest are untouched. `Set.Drain`, `Set.Close` and `Set.Done` act on all members as they do on a single listener.
+`OnChange` reports members that opened, failed or failed for another reason, together when they change together. It shares a goroutine with the automatic retries, so return promptly. A panic in a `Dialer`, `Admit` or `Authenticate` closes only that member's listener and flows; the member reports it and reopens at the next retry. To change a running set, `Add` new members and `Drain` or `Close` old ones; the rest are untouched. `Set.Drain`, `Set.Close` and `Set.Done` act on all members as they do on a single listener.
 
 ## Bind recovery and platform support
 

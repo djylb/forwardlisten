@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"slices"
 	"sync"
@@ -258,6 +259,103 @@ func TestSetReopensAfterAcceptFailure(t *testing.T) {
 	})
 }
 
+// A panic in a callback stops one listener, which is reported and reopened.
+func TestSetReopensAfterPanic(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode Mode
+		set  func(*Config, func())
+	}{
+		{"dial", TCP, func(c *Config, fail func()) {
+			c.Dialer = dialFunc(func(context.Context, string, string) (net.Conn, error) { fail(); return nil, net.ErrClosed })
+		}},
+		{"admit", TCP, func(c *Config, fail func()) { c.Admit = func(netip.Addr) bool { fail(); return false } }},
+		{"authenticate", Proxy, func(c *Config, fail func()) {
+			c.Authenticate = func(context.Context, net.Conn, Credentials) (bool, error) { fail(); return false, nil }
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				network := &busyNet{Net: memnet.New()}
+				clk := timeshim.NewFake(time.Unix(0, 0))
+				var states []error
+				s := newSet(t, SetConfig{Clock: clk, OnChange: func(m []*Member) { states = append(states, m[0].Status().Err) }})
+				cfg := Config{Dialer: &backend{}, Network: network, Mode: tc.mode, Address: setPort1}
+				other := cfg
+				other.Address = setPort2
+				tc.set(&cfg, func() { panic(io.ErrUnexpectedEOF) })
+				members := addTo(t, s, cfg, other)
+				c, err := network.DialFrom(t.Context(), string(TCP), netip.MustParseAddr("192.0.2.1"), setPort1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = c.Close() }()
+				go func() {
+					_, _ = io.WriteString(c, "CONNECT a:1 HTTP/1.1\r\nHost: a:1\r\nProxy-Authorization: Basic dTpw\r\n\r\n")
+				}()
+				synctest.Wait()
+				st := members[0].Status()
+				if _, ok := errors.AsType[*lifecycle.PanicError](st.Err); !ok || !errors.Is(st.Err, io.ErrUnexpectedEOF) || !st.RetryAt.Equal(clk.Now().Add(defaultRetryInterval)) {
+					t.Fatal(st)
+				}
+				if network.Listening(setPort1) || members[1].Status().Err != nil {
+					t.Fatal("not confined to one listener")
+				}
+				if _, err = c.Read(make([]byte, 1)); err == nil {
+					t.Fatal("connection left open")
+				}
+				clk.Advance(defaultRetryInterval)
+				synctest.Wait()
+				if st = members[0].Status(); st.Err != nil || len(states) != 2 || !errors.Is(states[0], io.ErrUnexpectedEOF) || states[1] != nil {
+					t.Fatal(st, states)
+				}
+			})
+		})
+	}
+}
+
+// firedClock hands its calls to the test and stops none of them, like timers
+// that have fired and whose calls have yet to run.
+type firedClock struct{ calls []func() }
+
+func (*firedClock) Now() time.Time { return time.Unix(0, 0) }
+
+func (c *firedClock) AfterFunc(_ time.Duration, f func()) timeshim.Timer {
+	c.calls = append(c.calls, f)
+	return firedTimer{}
+}
+
+type firedTimer struct{}
+
+func (firedTimer) Stop() bool               { return false }
+func (firedTimer) Reset(time.Duration) bool { return false }
+
+// A call of a replaced timer neither retries nor starts a second chain.
+func TestSetIgnoresReplacedTimer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		network := &busyNet{Net: memnet.New()}
+		clk := &firedClock{}
+		s := newSet(t, SetConfig{Clock: clk})
+		network.deny(setPort1, ErrAddressInUse)
+		network.deny(setPort2, ErrAddressInUse)
+		cfg := Config{Dialer: &backend{}, Network: network, Address: setPort1}
+		addTo(t, s, cfg)
+		network.deny(setPort1, nil)
+		if err := s.Retry(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		cfg.Address = setPort2
+		waiting := addTo(t, s, cfg)[0]
+		for i, want := range []struct{ binds, timers int }{{3, 2}, {4, 3}} {
+			clk.calls[i]()
+			synctest.Wait()
+			if binds := network.attempts(); binds != want.binds || len(clk.calls) != want.timers || waiting.Status().RetryAt.IsZero() {
+				t.Fatal(i, binds, len(clk.calls), waiting.Status())
+			}
+		}
+	})
+}
+
 // Members can be replaced while others serve, and a removed member never
 // comes back.
 func TestSetReplaceAndDrain(t *testing.T) {
@@ -300,8 +398,10 @@ func TestSetReplaceAndDrain(t *testing.T) {
 			t.Fatal("done with a flow left")
 		default:
 		}
-		if _, err = s.Add(t.Context(), cfg); !errors.Is(err, net.ErrClosed) {
-			t.Fatal(err)
+		binds := network.attempts()
+		_, err = s.Add(t.Context(), cfg)
+		if retried := s.Retry(t.Context()); !errors.Is(err, net.ErrClosed) || !errors.Is(retried, net.ErrClosed) || network.attempts() != binds {
+			t.Fatal(err, retried)
 		}
 		_ = c.Close()
 		<-s.Done()
@@ -390,7 +490,7 @@ func TestSetEndsWithItsOwner(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		network := &busyNet{Net: memnet.New()}
 		owner := lifecycle.New(t.Context(), lifecycle.CancelOnError())
-		s := newSet(t, SetConfig{Scope: owner})
+		s := newSet(t, SetConfig{Scope: owner, OnChange: func([]*Member) { t.Error("reported the shutdown") }})
 		m := addTo(t, s, Config{Dialer: &backend{}, Network: network, Address: setPort1})[0]
 		owner.Close(nil)
 		<-owner.Finished()

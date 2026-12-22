@@ -290,7 +290,6 @@ func (l *Listener) accept(ln net.Listener, udp bool, serve func(context.Context,
 				return nil
 			}
 			if !l.admit(c, udp) {
-				_ = c.Close()
 				continue
 			}
 			if err := l.sc.Go("flow", func(ctx context.Context) error {
@@ -324,7 +323,14 @@ func (l *Listener) acceptFailed(ctx context.Context, err error) {
 	}
 }
 
+// admit counts c as a flow, or closes it if it is refused or Admit panics.
 func (l *Listener) admit(c net.Conn, udp bool) bool {
+	admitted := false
+	defer func() {
+		if !admitted {
+			_ = c.Close()
+		}
+	}()
 	if l.cfg.Admit != nil {
 		src := netx.AddrFromNetAddr(c.RemoteAddr()).IP
 		if !src.IsValid() || !l.cfg.Admit(src.Unmap()) {
@@ -340,6 +346,7 @@ func (l *Listener) admit(c net.Conn, udp bool) bool {
 		l.udpFlows++
 	}
 	l.flows++
+	admitted = true
 	return true
 }
 

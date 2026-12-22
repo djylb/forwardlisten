@@ -25,11 +25,14 @@ type SetConfig struct {
 	// OnChange receives the members that opened, failed, or failed for a
 	// different reason since the last call. The outcome of Add and removals by
 	// the caller are not reported. Calls are sequential, hold no lock and may
-	// use the set. Read the present state with Status: several transitions
-	// of one member can arrive as one call.
+	// use the set, but must not wait for its Done. Read the present state
+	// with Status: several transitions of one member can arrive as one call.
+	//
+	// Calls share one goroutine with the automatic retries, so a callback
+	// that blocks delays them, and a slow bind delays the next call.
 	OnChange func(changed []*Member)
 	// RetryInterval separates attempts to open members whose address is in
-	// use or whose listener stopped accepting. One timer serves all of
+	// use or whose listener failed while it served. One timer serves all of
 	// them. Zero selects five seconds, negative leaves retries to Retry.
 	RetryInterval time.Duration
 }
@@ -37,6 +40,11 @@ type SetConfig struct {
 // Set owns listeners that open independently. A member that cannot bind
 // keeps its place and its error while the others serve, and the set retries
 // it. Use ListenGroup when either all listeners or none must open.
+//
+// A listener that stops accepting, or whose Dialer, Admit or Authenticate
+// panics, closes alone with its flows. Its member reports the error, a
+// *lifecycle.PanicError for a panic, and is retried like a busy address, so
+// one bad flow does not take the address out of service for good.
 //
 // A Reserve callback of a member runs while the set is binding and must not
 // call the set or its members.
@@ -51,6 +59,7 @@ type Set struct {
 	binding  chan struct{} // holds one token while a bind runs, taken before mu
 	cfg      SetConfig
 	retryAt  time.Time
+	armed    uint64 // identifies the current timer, since a stopped one may still call
 	members  []*Member
 	changed  []*Member
 	mu       sync.Mutex
@@ -78,7 +87,8 @@ type MemberStatus struct {
 	// scheduled.
 	RetryAt time.Time
 	// Err explains why the member is not listening. Bind failures are a
-	// *BindError. It matches net.ErrClosed once the member or the set is
+	// *BindError, and a listener that failed while serving reports what
+	// stopped it. It matches net.ErrClosed once the member or the set is
 	// drained or closed.
 	Err error
 	// Mode is the configured mode.
@@ -141,6 +151,9 @@ func (s *Set) Add(ctx context.Context, configs ...Config) ([]*Member, error) {
 		return nil, ctx.Err()
 	}
 	defer func() { <-s.binding }()
+	if err := s.ended(ctx); err != nil {
+		return nil, err
+	}
 	ready := make(chan struct{})
 	opened := make([]*Listener, len(added))
 	for i, m := range added {
@@ -171,11 +184,18 @@ func (s *Set) ended(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if s.sc.Context().Err() != nil {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopping || s.closedLocked() {
 		return net.ErrClosed
 	}
 	return nil
 }
+
+// closedLocked reports whether the set's scope is closing. The scope has its
+// cause before it closes the listeners' scopes, and its context ends only
+// after them.
+func (s *Set) closedLocked() bool { return s.sc.Cause() != nil }
 
 // settleLocked records the outcome of a bind. The caller opens the ready
 // gate afterwards, so accepting cannot have failed yet.
@@ -198,15 +218,19 @@ func (s *Set) lost(l *Listener) {
 	}
 	delete(s.live, l)
 	m.ln = nil
-	switch err := l.Err(); {
-	case m.removed:
-	case err == nil: // the scope is closing
-		m.err = net.ErrClosed
-	default:
-		m.err, m.retry = err, true
-		s.changedLocked(m)
-		s.scheduleLocked()
+	if m.removed {
+		return
 	}
+	if s.closedLocked() {
+		m.err = net.ErrClosed
+		return
+	}
+	m.err, m.retry = l.Err(), true
+	if m.err == nil { // a task of the listener failed, such as a panicking callback
+		m.err = l.sc.Cause()
+	}
+	s.changedLocked(m)
+	s.scheduleLocked()
 }
 
 func (s *Set) changedLocked(m *Member) {
@@ -233,13 +257,19 @@ func (s *Set) scheduleLocked() {
 		if s.timer != nil {
 			s.timer.Stop()
 		}
+		s.armed++
 		s.timer, s.retryAt, s.due = nil, time.Time{}, false
 	case s.timer == nil && !s.due:
 		s.retryAt = s.cfg.Clock.Now().Add(s.cfg.RetryInterval)
+		s.armed++
+		armed := s.armed
 		s.timer = s.cfg.Clock.AfterFunc(s.cfg.RetryInterval, func() {
 			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.armed != armed {
+				return
+			}
 			s.timer, s.due = nil, true
-			s.mu.Unlock()
 			s.notify()
 		})
 	}
@@ -334,7 +364,8 @@ func (s *Set) rebind(ctx context.Context, m *Member) {
 
 // Retry attempts to open every member that is not listening, whatever its
 // error, and returns after the last attempt. The outcome is in each
-// member's Status. An error means that ctx or the set ended first.
+// member's Status. An error means that ctx ended first or
+// the set is draining or closed.
 func (s *Set) Retry(ctx context.Context) error {
 	s.attempt(ctx, true)
 	s.mu.Lock()
